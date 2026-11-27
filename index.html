@@ -99,7 +99,7 @@ table.data input{border:none;background:transparent;width:100%;padding:2px}
     <h1 id="appname">إنفرا بايلوت — المكتب الفني</h1>
     <span class="sub">InfraPilot 3D Tools</span>
   </span>
-  <span class="ver">v0.4</span>
+  <span class="ver">v0.5</span>
   <span class="sp"></span>
   <button id="themebtn" class="hbtn" title="Theme">☾</button>
   <button id="langbtn" class="hbtn">EN</button>
@@ -397,6 +397,183 @@ var Core = Core || {};
     return m;
   };
 
+  /* Name-based header detection only (no positional fallback): used when scanning a real
+     spreadsheet where the header row may sit under title rows. */
+  function detectBoqColumnsByName(header) {
+    var m = {
+      code: findCol(header, ["item", "code", "كود", "بند", "رقم"]),
+      desc: findCol(header, ["desc", "وصف", "بيان", "العمل"]),
+      unit: findCol(header, ["unit", "وحدة", "الوحدة"]),
+      qty: findCol(header, ["qty", "quantity", "كمية", "الكمية"]),
+      price: findCol(header, ["price", "rate", "سعر", "فئة", "الفئة"])
+    };
+    return (m.desc >= 0 && m.qty >= 0) ? m : null;
+  }
+  function detectLogColumnsByName(header) {
+    var m = {
+      date: findCol(header, ["date", "تاريخ", "اليوم"]),
+      code: findCol(header, ["item", "code", "كود", "بند"]),
+      qty: findCol(header, ["qty", "quantity", "كمية", "المنفذ"]),
+      notes: findCol(header, ["note", "ملاحظ", "بيان"])
+    };
+    return (m.code >= 0 && m.qty >= 0) ? m : null;
+  }
+
+  var TOTAL_WORDS = ["إجمالي", "الإجمالي", "المجموع", "اجمالي", "total", "sum", "subtotal"];
+  function isTotalRow(s) {
+    s = String(s || "").toLowerCase();
+    for (var i = 0; i < TOTAL_WORDS.length; i++) if (s.indexOf(TOTAL_WORDS[i]) >= 0) return true;
+    return false;
+  }
+
+  /* Robust BOQ import: scans the first 30 rows for a header row (name match), falls back to
+     positional mapping on the first dense row, skips totals/invalid rows.
+     Returns {items, headerRow, headers, skippedInvalid, skippedTotals} — items may be []. */
+  /* Stable signature of a header row, used to remember per-shape column mappings. */
+  Core.headerSignature = function (headers) {
+    return (headers || []).map(function (h) {
+      return String(h || "").toLowerCase().replace(/[\s_\-\.\(\)]/g, "");
+    }).join("|");
+  };
+
+  /* Detect the BOQ header row and column mapping in raw sheet rows.
+     Returns {headerRow, headers, map} or null. map fields: code, desc, unit, qty, price (-1 = absent). */
+  Core.detectBoqHeader = function (rows) {
+    if (!rows || !rows.length) return null;
+    var limit = Math.min(rows.length, 30);
+    for (var i = 0; i < limit; i++) {
+      var m = detectBoqColumnsByName(rows[i]);
+      if (m) return { headerRow: i, headers: rows[i].map(function (x) { return String(x || ""); }), map: m };
+    }
+    /* positional fallback: first dense row followed by numeric qty */
+    for (i = 0; i < limit; i++) {
+      var r = rows[i], dense = 0;
+      for (var j = 0; j < r.length; j++) if (String(r[j]).trim() !== "") dense++;
+      if (dense >= 4 && i + 1 < rows.length && !isNaN(num(rows[i + 1][3]))) {
+        return { headerRow: i, headers: r.map(function (x) { return String(x || ""); }),
+          map: { code: 0, desc: 1, unit: 2, qty: 3, price: r.length > 4 ? 4 : -1 } };
+      }
+    }
+    return null;
+  };
+
+  /* Import BOQ items from rows using an explicit header row index and column map.
+     Handles section headers (section.item codes), subtotal/total rows, breakdown sub-lines
+     (attached to the parent item as notes) and group-label lines. */
+  Core.importBoqRowsWithMap = function (rows, headerIdx, m) {
+    var res = { items: [], headerRow: headerIdx, headers: (rows[headerIdx] || []).map(function (x) { return String(x || ""); }), skippedInvalid: 0, skippedTotals: 0, skippedNotes: 0 };
+    var section = "", inBreakdown = false, last = null, used = {};
+    for (var i = headerIdx + 1; i < rows.length; i++) {
+      var row = rows[i];
+      var codeRaw = m.code >= 0 ? String(row[m.code] || "").trim() : "";
+      var desc = m.desc >= 0 ? String(row[m.desc] || "").trim() : "";
+      var unit = m.unit >= 0 ? String(row[m.unit] || "").trim() : "";
+      var q = num(row[m.qty]);
+      var price = m.price >= 0 ? num(row[m.price]) : NaN;
+      var text = codeRaw + " " + desc;
+      if (!text.trim() && isNaN(q)) continue;
+      if (isTotalRow(text)) { res.skippedTotals++; inBreakdown = false; continue; }
+      var dl = desc.toLowerCase();
+      if (dl === "breakdown" || dl === "break down" || dl.indexOf("breakdown of") === 0) { inBreakdown = true; continue; }
+      /* section header: bare number (1, 2, 6.1 ...) + title, no qty, no unit */
+      if (/^\d+(\.\d+)*$/.test(codeRaw) && isNaN(q) && !unit && desc) { section = codeRaw; inBreakdown = false; continue; }
+      /* group label line: text only */
+      if (!codeRaw && isNaN(q) && desc) { res.skippedNotes++; continue; }
+      /* breakdown / unpriced sub-line: no item number, has qty, no rate -> note on the parent item */
+      if (!codeRaw && !isNaN(q) && (isNaN(price) || inBreakdown)) {
+        if (last) last.notes = (last.notes ? last.notes + "\n" : "") + (desc ? desc + " - " : "") + q + (unit ? " " + unit : "");
+        res.skippedNotes++;
+        continue;
+      }
+      if (isNaN(q)) { res.skippedInvalid++; continue; }
+      var code = codeRaw || "R" + (i - headerIdx);
+      if (section && codeRaw) code = section + "." + codeRaw;
+      while (used[code]) code += "-x";
+      used[code] = true;
+      inBreakdown = false;
+      last = { code: code, desc: desc, unit: unit, qty: q, price: isNaN(price) ? 0 : price };
+      res.items.push(last);
+    }
+    return res;
+  };
+
+  /* One-step import: detect header, then import. */
+  Core.importBoqRows = function (rows) {
+    var det = Core.detectBoqHeader(rows);
+    if (!det) return { items: [], headerRow: -1, headers: [], skippedInvalid: 0, skippedTotals: 0, skippedNotes: 0 };
+    return Core.importBoqRowsWithMap(rows, det.headerRow, det.map);
+  };
+
+  /* Robust daily-log import: same scanning approach. */
+  Core.importLogRows = function (rows) {
+    var res = { items: [], headerRow: -1, headers: [], skippedInvalid: 0, skippedTotals: 0 };
+    if (!rows || !rows.length) return res;
+    var m = null, h = -1, limit = Math.min(rows.length, 30);
+    for (var i = 0; i < limit; i++) {
+      m = detectLogColumnsByName(rows[i]);
+      if (m) { h = i; break; }
+    }
+    if (!m) {
+      for (i = 0; i < limit; i++) {
+        var r = rows[i], dense = 0;
+        for (var j = 0; j < r.length; j++) if (String(r[j]).trim() !== "") dense++;
+        if (dense >= 3 && i + 1 < rows.length && !isNaN(num(rows[i + 1][2]))) {
+          m = { date: 0, code: 1, qty: 2, notes: r.length > 3 ? 3 : -1 };
+          h = i; break;
+        }
+      }
+    }
+    if (!m) return res;
+    res.headerRow = h;
+    res.headers = (rows[h] || []).map(function (x) { return String(x || ""); });
+    for (i = h + 1; i < rows.length; i++) {
+      var row = rows[i], q = num(row[m.qty]);
+      var text = String(row[m.date] || "") + " " + String(row[m.code] || "");
+      if (!text.trim() && isNaN(q)) continue;
+      if (isTotalRow(text)) { res.skippedTotals++; continue; }
+      if (isNaN(q) || !String(row[m.code] || "").trim()) { res.skippedInvalid++; continue; }
+      res.items.push({
+        date: String(row[m.date] || "").slice(0, 10),
+        code: String(row[m.code] || "").trim(),
+        qty: q,
+        notes: m.notes >= 0 ? String(row[m.notes] || "").trim() : ""
+      });
+    }
+    return res;
+  };
+
+  /* Pick the best sheet of a workbook for a kind ("boq"|"log"). Needs the XLSX global.
+     Returns {sheetName, result} — result.items empty when nothing was recognized. */
+  Core.importWorkbook = function (wb, kind) {
+    var fn = kind === "log" ? Core.importLogRows : Core.importBoqRows;
+    var best = null, sheets = [];
+    wb.SheetNames.forEach(function (sn) {
+      var rows;
+      try { rows = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, raw: false, defval: "" }); }
+      catch (e) { rows = []; }
+      var r = fn(rows);
+      sheets.push({ name: sn, items: r.items.length, headers: r.headers });
+      if (!best || r.items.length > best.result.items.length) best = { sheetName: sn, result: r };
+    });
+    best.sheets = sheets;
+    return best;
+  };
+
+  /* Sheet rows for the mapping-preview UI: all sheets as raw rows with BOQ header detection. */
+  Core.scanWorkbookBoq = function (wb) {
+    var out = [];
+    wb.SheetNames.forEach(function (sn) {
+      var rows;
+      try { rows = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, raw: false, defval: "" }); }
+      catch (e) { rows = []; }
+      var det = Core.detectBoqHeader(rows);
+      var items = det ? Core.importBoqRowsWithMap(rows, det.headerRow, det.map).items.length : 0;
+      out.push({ name: sn, rows: rows, detection: det, itemCount: items });
+    });
+    out.sort(function (a, b) { return b.itemCount - a.itemCount; });
+    return out;
+  };
+
   /* rows -> boq items [{code,desc,unit,qty,price}] skipping the header row */
   Core.rowsToBoq = function (rows) {
     if (!rows || rows.length < 2) return [];
@@ -480,7 +657,7 @@ var Core = Core || {};
       var c = cum[b.code] || 0;
       var pct = b.qty > 0 ? (c / b.qty) * 100 : 0;
       return {
-        code: b.code, desc: b.desc, unit: b.unit, boqQty: b.qty, price: b.price,
+        code: b.code, desc: b.desc, unit: b.unit, boqQty: b.qty, price: b.price, notes: b.notes || "",
         cum: round(c, 3), pct: round(pct, 1),
         remaining: round(b.qty - c, 3),
         value: round(c * (b.price || 0), 2),
@@ -1125,6 +1302,15 @@ var Core = Core || {};
     var out = new Uint8Array(XLSX.write(wb, { type: "array", bookType: "xlsx" }));
     download(name + ".xlsx", out, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
   }
+  function readWorkbookFile(file, cb) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      try { cb(null, XLSX.read(new Uint8Array(reader.result), { type: "array" })); }
+      catch (e) { cb(e); }
+    };
+    reader.onerror = function () { cb(new Error("read")); };
+    reader.readAsArrayBuffer(file);
+  }
   function readTableFile(file, cb) {
     var reader = new FileReader();
     reader.onload = function () {
@@ -1277,15 +1463,103 @@ var Core = Core || {};
   }
 
   /* ---------- BOQ ---------- */
+  var PENDING_BOQ = null; /* {sheets: Core.scanWorkbookBoq(wb), sel: int, map: {code,desc,unit,qty,price}} */
+
+  function boqMapField(key, labelAr, labelEn, optional) {
+    var det = PENDING_BOQ.sheets[PENDING_BOQ.sel].detection;
+    var headers = det ? det.headers : [];
+    var opts = (optional ? '<option value="-1"' + (PENDING_BOQ.map[key] < 0 ? " selected" : "") + ">" + T("— بدون —", "— none —") + "</option>" : "");
+    for (var i = 0; i < headers.length; i++) {
+      if (!String(headers[i]).trim()) continue;
+      opts += '<option value="' + i + '"' + (PENDING_BOQ.map[key] === i ? " selected" : "") + ">" + esc(String(headers[i]).slice(0, 40)) + "</option>";
+    }
+    return '<label style="flex:1;min-width:120px">' + T(labelAr, labelEn) + '<select id="bm_' + key + '" style="width:100%">' + opts + "</select></label>";
+  }
+
+  function renderBoqPendingHtml() {
+    var sh = PENDING_BOQ.sheets[PENDING_BOQ.sel];
+    var det = sh.detection;
+    var html = '<div class="card" style="border-color:var(--accent)"><h3>' + T("معاينة الاستيراد — راجع الأعمدة ثم أكّد", "Import preview — check the columns, then confirm") + "</h3>";
+    if (PENDING_BOQ.sheets.length > 1) {
+      html += '<label>' + T("الشيت", "Sheet") + '</label><select id="bm_sheet">' + PENDING_BOQ.sheets.map(function (s, i) {
+        return '<option value="' + i + '"' + (i === PENDING_BOQ.sel ? " selected" : "") + ">" + esc(s.name) + " (" + s.itemCount + " " + T("بند", "items") + ")</option>";
+      }).join("") + "</select>";
+    }
+    html += '<div class="row wrap">' +
+      boqMapField("code", "كود البند", "Item no.", true) +
+      boqMapField("desc", "الوصف", "Description", false) +
+      boqMapField("unit", "الوحدة", "Unit", true) +
+      boqMapField("qty", "الكمية", "Quantity", false) +
+      boqMapField("price", "سعر الوحدة", "Unit rate", true) +
+      "</div>";
+    var r = Core.importBoqRowsWithMap(sh.rows, det.headerRow, PENDING_BOQ.map);
+    var miss = (PENDING_BOQ.map.desc < 0 || PENDING_BOQ.map.qty < 0);
+    if (r.items.length && !miss) {
+      html += "<table class='data'><tr><th>" + T("الكود", "Code") + "</th><th>" + T("الوصف", "Description") + "</th><th>" + T("الوحدة", "Unit") + "</th><th>" + T("الكمية", "Qty") + "</th><th>" + T("السعر", "Rate") + "</th></tr>";
+      r.items.slice(0, 3).forEach(function (it) {
+        html += "<tr><td>" + esc(it.code) + "</td><td>" + esc(it.desc.slice(0, 60)) + (it.desc.length > 60 ? "…" : "") + "</td><td>" + esc(it.unit) + "</td><td>" + it.qty + "</td><td>" + it.price + "</td></tr>";
+      });
+      html += "</table>";
+      if (r.items.length > 3) html += '<div class="hint">… ' + T("و", "and") + " " + (r.items.length - 3) + " " + T("بند آخر", "more items") + "</div>";
+      var notes = [];
+      if (r.skippedTotals) notes.push(T("سيتم تخطي صفوف الإجمالي:", "Totals rows will be skipped:") + " " + r.skippedTotals);
+      if (r.skippedNotes) notes.push(T("سطور توضيحية/تفصيلية ستُحفظ كملاحظات:", "Note/breakdown lines saved as notes:") + " " + r.skippedNotes);
+      if (notes.length) html += '<div class="hint">' + notes.join(" — ") + "</div>";
+      html += '<div class="row"><button class="btn primary" id="bm_confirm">' + T("تأكيد الاستيراد", "Confirm import") + " (" + r.items.length + " " + T("بند", "items") + ')</button> <button class="btn" id="bm_cancel">' + T("إلغاء", "Cancel") + "</button></div>";
+    } else {
+      html += '<div class="warn">' + (miss ? T("حدد عمودي الوصف والكمية على الأقل", "Select at least the description and quantity columns") : T("لا توجد بنود صالحة بهذا التعيين — جرّب تعديل الأعمدة", "No valid items with this mapping — try adjusting the columns")) + "</div>";
+      html += '<div class="row"><button class="btn" id="bm_cancel">' + T("إلغاء", "Cancel") + "</button></div>";
+    }
+    return html + "</div>";
+  }
+
+  function bindBoqPending() {
+    if (!PENDING_BOQ) return;
+    ["code", "desc", "unit", "qty", "price"].forEach(function (k) {
+      var s = el("bm_" + k);
+      if (s) s.onchange = function () { PENDING_BOQ.map[k] = parseInt(s.value, 10); render(); };
+    });
+    var ss = el("bm_sheet");
+    if (ss) ss.onchange = function () {
+      PENDING_BOQ.sel = parseInt(ss.value, 10);
+      var det = PENDING_BOQ.sheets[PENDING_BOQ.sel].detection;
+      PENDING_BOQ.map = det ? Object.assign({}, det.map) : { code: -1, desc: -1, unit: -1, qty: -1, price: -1 };
+      render();
+    };
+    var cf = el("bm_confirm");
+    if (cf) cf.onclick = function () {
+      var sh = PENDING_BOQ.sheets[PENDING_BOQ.sel];
+      var r = Core.importBoqRowsWithMap(sh.rows, sh.detection.headerRow, PENDING_BOQ.map);
+      if (!r.items.length) return;
+      DB.boq = r.items;
+      if (!DB.ui.boqMaps) DB.ui.boqMaps = {};
+      DB.ui.boqMaps[Core.headerSignature(r.headers)] = Object.assign({}, PENDING_BOQ.map);
+      var sheetName = sh.name, multi = PENDING_BOQ.sheets.length > 1;
+      var skipped = r.skippedTotals + r.skippedNotes;
+      PENDING_BOQ = null;
+      save(); render();
+      var msg = '<span class="ok">\u2713 ' + T("تم استيراد", "Imported") + " " + r.items.length + " " + T("بند", "items") +
+        (multi ? " " + T("من شيت", "from sheet") + " \u00AB" + esc(sheetName) + "\u00BB" : "") + "</span>";
+      if (skipped) msg += "<br><span class='hint'>" + T("تم تخطي", "Skipped") + " " + skipped + " " + T("صف (إجماليات وملاحظات)", "rows (totals and notes)") + "</span>";
+      el("boq_import_status").innerHTML = msg;
+      toast(T("تم استيراد", "Imported") + " " + r.items.length);
+    };
+    var cn = el("bm_cancel");
+    if (cn) cn.onclick = function () { PENDING_BOQ = null; render(); };
+  }
+
   function renderBoq(c) {
     var prog = DB.boq.length ? Core.progress(DB.boq, DB.log) : null;
     var html = "";
     html += '<div class="card"><h3>' + T("1) استيراد جدول الكميات (BOQ)", "1) Import BOQ") + "</h3>";
-    html += '<div class="row"><input type="file" id="boq_file" accept=".xlsx,.xls,.csv"><span class="hint">' + T("أو الصق الجدول هنا (كود، وصف، وحدة، كمية، سعر):", "Or paste the table here (code, description, unit, qty, price):") + "</span></div>";
+    html += '<div class="row"><input type="file" id="boq_file" accept=".xlsx,.xls,.csv"><span class="hint">' + T("يُستورد تلقائياً فور اختيار الملف", "Imports automatically when you choose the file") + "</span></div>";
+    html += '<div class="result" id="boq_import_status"></div>';
+    html += '<div class="hint">' + T("أو الصق الجدول هنا (كود، وصف، وحدة، كمية، سعر):", "Or paste the table here (code, description, unit, qty, price):") + "</div>";
     html += '<textarea id="boq_paste" rows="4" placeholder="RD-01	أعمال حفر	م3	5000	12&#10;RD-02	أعمال ردم	م3	8000	9"></textarea>';
     html += '<button class="btn" id="boq_paste_btn">' + T("استيراد من النص", "Import pasted") + "</button>";
     html += ' <button class="btn danger" id="boq_clear">' + T("مسح BOQ", "Clear BOQ") + "</button>";
     html += '<div class="hint">' + T("البنود الحالية:", "Current items:") + " " + DB.boq.length + "</div></div>";
+    if (PENDING_BOQ && PENDING_BOQ.sheets[PENDING_BOQ.sel] && PENDING_BOQ.sheets[PENDING_BOQ.sel].detection) html += renderBoqPendingHtml();
 
     html += '<div class="card"><h3>' + T("2) السجل اليومي للكميات", "2) Daily quantity log") + "</h3>";
     html += '<div class="row wrap"><input type="date" id="log_date" value="' + Core.today() + '">';
@@ -1295,6 +1569,7 @@ var Core = Core || {};
     html += '<input id="log_notes" placeholder="' + T("ملاحظات", "Notes") + '">';
     html += '<button class="btn primary" id="log_add">' + T("إضافة", "Add") + "</button></div>";
     html += '<div class="row"><input type="file" id="log_file" accept=".xlsx,.xls,.csv"><button class="btn" id="log_paste_btn">' + T("استيراد من نص", "Import pasted") + "</button></div>";
+    html += '<div class="result" id="log_import_status"></div>';
     html += '<textarea id="log_paste" rows="3" placeholder="2026-11-14	RD-01	320"></textarea>';
     html += '<div class="hint">' + T("القيود الحالية:", "Current entries:") + " " + DB.log.length + ' <button class="btn danger small" id="log_clear">' + T("مسح السجل", "Clear log") + "</button></div></div>";
 
@@ -1319,11 +1594,23 @@ var Core = Core || {};
 
     el("boq_file").onchange = function (e) {
       if (!e.target.files[0]) return;
-      readTableFile(e.target.files[0], function (err, rows) {
-        if (err) return toast(T("تعذر قراءة الملف", "Could not read file"));
-        var items = Core.rowsToBoq(rows);
-        if (!items.length) return toast(T("لم يتم العثور على بنود صالحة", "No valid items found"));
-        DB.boq = items; save(); render(); toast(T("تم استيراد", "Imported") + " " + items.length);
+      var st = el("boq_import_status");
+      st.textContent = T("جاري قراءة الملف...", "Reading file...");
+      readWorkbookFile(e.target.files[0], function (err, wb) {
+        if (err) { st.innerHTML = '<span class="bad-t">' + T("تعذر قراءة الملف — تأكد أنه Excel أو CSV سليم", "Could not read the file — make sure it is a valid Excel or CSV") + "</span>"; return; }
+        var sheets = Core.scanWorkbookBoq(wb);
+        if (!sheets.length || !sheets[0].detection) {
+          var sheetInfo = sheets.map(function (s) { var hh = s.rows[0] || []; return s.name + " (" + hh.filter(Boolean).slice(0, 6).join(" | ") + ")"; }).join(" ؛ ");
+          st.innerHTML = '<span class="bad-t">' + T("تعذر التعرف على أعمدة الجدول في أي شيت", "Could not recognize the table columns in any sheet") +
+            "</span><br><span class='hint'>" + T("الأعمدة المطلوبة: كود/بند، وصف/بيان، وحدة، كمية، سعر (عربي أو إنجليزي). الشيتات الموجودة:", "Required columns: code/item, description, unit, quantity, price (Arabic or English). Sheets found:") + " " + esc(sheetInfo) + "</span>";
+          return;
+        }
+        var det = sheets[0].detection;
+        var sig = Core.headerSignature(det.headers);
+        var remembered = DB.ui.boqMaps && DB.ui.boqMaps[sig];
+        PENDING_BOQ = { sheets: sheets, sel: 0, map: remembered ? Object.assign({}, remembered) : Object.assign({}, det.map) };
+        render();
+        if (remembered) el("boq_import_status").innerHTML = '<span class="hint">' + T("تم تطبيق تعيين الأعمدة المحفوظ لهذا الشكل من الملفات", "Applied the saved column mapping for this file layout") + "</span>";
       });
     };
     el("boq_paste_btn").onclick = function () {
@@ -1332,6 +1619,7 @@ var Core = Core || {};
       DB.boq = items; save(); render(); toast(T("تم استيراد", "Imported") + " " + items.length);
     };
     el("boq_clear").onclick = function () { if (confirm(T("مسح كل بنود BOQ؟", "Clear all BOQ items?"))) { DB.boq = []; save(); render(); } };
+    bindBoqPending();
     el("log_add").onclick = function () {
       var q = Core.num(el("log_qty").value);
       if (isNaN(q) || !el("log_code").value.trim()) return toast(T("أدخل كود البند والكمية", "Enter item code and quantity"));
@@ -1340,11 +1628,20 @@ var Core = Core || {};
     };
     el("log_file").onchange = function (e) {
       if (!e.target.files[0]) return;
-      readTableFile(e.target.files[0], function (err, rows) {
-        if (err) return toast(T("تعذر قراءة الملف", "Could not read file"));
-        var items = Core.rowsToLog(rows);
-        if (!items.length) return toast(T("لم يتم العثور على قيود صالحة", "No valid entries found"));
-        DB.log = DB.log.concat(items); save(); render(); toast(T("تم استيراد", "Imported") + " " + items.length);
+      var st = el("log_import_status");
+      st.textContent = T("جاري قراءة الملف...", "Reading file...");
+      readWorkbookFile(e.target.files[0], function (err, wb) {
+        if (err) { st.innerHTML = '<span class="bad-t">' + T("تعذر قراءة الملف — تأكد أنه Excel أو CSV سليم", "Could not read the file — make sure it is a valid Excel or CSV") + "</span>"; return; }
+        var pick = Core.importWorkbook(wb, "log");
+        var r = pick.result;
+        if (!r.items.length) {
+          st.innerHTML = '<span class="bad-t">' + T("تعذر التعرف على أعمدة السجل (تاريخ، كود، كمية)", "Could not recognize the log columns (date, code, qty)") + "</span>";
+          return;
+        }
+        DB.log = DB.log.concat(r.items); save(); render();
+        el("log_import_status").innerHTML = '<span class="ok">✓ ' + T("تم استيراد", "Imported") + " " + r.items.length + " " + T("قيد", "entries") +
+          (pick.sheets.length > 1 ? " " + T("من شيت", "from sheet") + ' \u00AB' + esc(pick.sheetName) + '\u00BB' : "") + "</span>";
+        toast(T("تم استيراد", "Imported") + " " + r.items.length);
       });
     };
     el("log_paste_btn").onclick = function () {
@@ -2024,6 +2321,44 @@ var Core = Core || {};
       tab("home");
       ok("home tool cards navigate", !!document.querySelector('.tool-card[data-go="boq"]'));
     } catch (e) { out.push("FAIL exception: " + e.message); }
+
+    /* async: real xlsx file through the BOQ file input with mapping preview */
+    try {
+      tab("boq");
+      var wbT = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wbT, XLSX.utils.aoa_to_sheet([["cover page"]]), "Cover");
+      XLSX.utils.book_append_sheet(wbT, XLSX.utils.aoa_to_sheet([
+        ["BANNER ROW", "", "", "", ""],
+        ["ITEM NO.", "DESCRIPTION", "QTY", "UNIT", "UNIT RATE"],
+        ["1", "SITE PREPARATION", "", "", ""],
+        ["1", "Excavation works", "100", "CM", "25"],
+        ["2", "Backfill works", "50", "CM", "10"],
+        ["SUB TOTAL", "", "", "", ""]
+      ]), "VO-1");
+      var bytesT = XLSX.write(wbT, { type: "array", bookType: "xlsx" });
+      var fT = new File([bytesT], "vo.xlsx", { type: "application/vnd.ms-excel" });
+      var dtT = new DataTransfer(); dtT.items.add(fT);
+      var inpT = el("boq_file"); inpT.files = dtT.files; inpT.dispatchEvent(new Event("change"));
+      var tries = 0;
+      var iv = setInterval(function () {
+        tries++;
+        if (el("bm_confirm")) {
+          clearInterval(iv);
+          ok("xlsx import shows mapping preview", !!el("bm_desc") && !!el("bm_qty"));
+          el("bm_confirm").click();
+          ok("xlsx import confirmed into DB", DB.boq.length === 2 && DB.boq[0].code === "1.1" && DB.boq[1].code === "1.2");
+          ok("import status line visible", el("boq_import_status").textContent.indexOf("2") >= 0);
+          ok("column mapping remembered", !!(DB.ui.boqMaps && Object.keys(DB.ui.boqMaps).length === 1));
+          finishUitest(out);
+        } else if (tries > 50) {
+          clearInterval(iv);
+          ok("xlsx import shows mapping preview", false);
+          finishUitest(out);
+        }
+      }, 100);
+    } catch (e) { out.push("FAIL exception: " + e.message); finishUitest(out); }
+  }
+  function finishUitest(out) {
     var pre = document.createElement("pre");
     pre.id = "selftest-out";
     pre.textContent = out.join("\n");
@@ -2112,7 +2447,7 @@ var Core = Core || {};
 <script>
 if ('serviceWorker' in navigator && location.protocol.indexOf('http') === 0) {
   navigator.serviceWorker.register('./sw.js').then(function () { return navigator.serviceWorker.ready; })
-  .then(function () { return caches.open('ipto-v040').then(function (c) { return c.keys(); }); })
+  .then(function () { return caches.open('ipto-v050').then(function (c) { return c.keys(); }); })
   .then(function (keys) { document.title = document.title + ' [SW_READY CACHED:' + keys.length + ']'; })
   .catch(function (e) { document.title = document.title + ' [SW_FAIL ' + e.message + ']'; });
 }
